@@ -1,138 +1,258 @@
 import asyncio
-import unittest
-from datetime import datetime, timezone
+from datetime import timedelta
+from decimal import Decimal
+from urllib.parse import parse_qs, urlparse
 
-from _samples import credit_text, make_mail
-from fampay_gateway import FamPayGateway, NoFreeAmount
+import pytest
 
-NOW = 1_797_000_000.0
-
-
-class FakeInbox:
-    def __init__(self, mails):
-        self.mails = mails
-
-    def recent(self, since, limit):
-        return list(self.mails)
+import fampay_gateway.gateway as gateway_module
+from fampay_gateway import FamPayGateway, GmailInbox
+from support import NOW, UTR, FakeInbox, alert_body, auth_for, build_mail, make_gateway
 
 
-def build(mails=(), clock=lambda: NOW, **options):
-    return FamPayGateway("test@fam", inbox=FakeInbox(list(mails)), clock=clock, **options)
+def test_requires_upi_id():
+    with pytest.raises(ValueError):
+        FamPayGateway("   ", inbox=FakeInbox([]))
+    with pytest.raises(ValueError):
+        FamPayGateway("", inbox=FakeInbox([]))
 
 
-def mail_for(order, offset=5, **options):
-    when = datetime.fromtimestamp(order.created_at + offset, tz=timezone.utc)
-    return make_mail(credit_text(order.amount_str), date=when, **options)
+def test_upi_id_is_stripped():
+    gateway = FamPayGateway("  shop@fam  ", inbox=FakeInbox([]))
+    assert gateway.upi_id == "shop@fam"
 
 
-class OrderTests(unittest.TestCase):
-    def test_amounts_are_unique_and_bounded(self):
-        gateway = build()
-        amounts = {gateway.create_order(i, 100).amount_str for i in range(99)}
-        self.assertEqual(len(amounts), 99)
-        self.assertTrue(all("100.01" <= a <= "100.99" for a in amounts))
-        with self.assertRaises(NoFreeAmount):
-            gateway.create_order(99, 100)
-
-    def test_same_owner_same_base_reuses_order(self):
-        gateway = build()
-        first = gateway.create_order(1, 220)
-        self.assertIs(gateway.create_order(1, 220), first)
-        self.assertIsNot(gateway.create_order(1, 640), first)
-
-    def test_order_expires(self):
-        now = [NOW]
-        gateway = build(clock=lambda: now[0])
-        gateway.create_order(1, 220)
-        now[0] += 901
-        self.assertIsNone(gateway.get_order(1))
-
-    def test_fractional_base_is_rejected(self):
-        with self.assertRaises(ValueError):
-            build().create_order(1, "220.50")
-
-    def test_payment_uri(self):
-        gateway = build(payee="Premium Shop")
-        order = gateway.create_order(1, 220)
-        uri = gateway.payment_uri(order)
-        self.assertTrue(uri.startswith("upi://pay?pa=test@fam&pn=Premium%20Shop&am=220."))
-        self.assertTrue(uri.endswith("&cu=INR"))
-
-    def test_qr_png(self):
-        try:
-            import qrcode  # noqa: F401
-            from PIL import Image  # noqa: F401
-        except ImportError:
-            self.skipTest("qrcode/pillow not installed")
-        gateway = build()
-        data = gateway.qr(gateway.create_order(1, 220))
-        self.assertTrue(data.startswith(b"\x89PNG"))
+def test_sender_domains_are_normalised():
+    gateway = FamPayGateway("shop@fam", inbox=FakeInbox([]), sender_domains=("@FamApp.in",))
+    assert gateway.sender_domains == ("famapp.in",)
 
 
-class CheckTests(unittest.TestCase):
-    def setUp(self):
-        self.gateway = build()
-        self.order = self.gateway.create_order(1, 220)
-
-    def verify(self, mails, **options):
-        gateway = build(mails, **options)
-        order = gateway.create_order(1, 220)
-        return gateway, order
-
-    def test_matching_payment_is_found(self):
-        gateway, order = self.verify([])
-        gateway.inbox.mails = [mail_for(order)]
-        payment = gateway.check(order)
-        self.assertEqual(payment.utr, "635025723453")
-        self.assertEqual(payment.amount, order.amount)
-
-    def test_async_check(self):
-        gateway, order = self.verify([])
-        gateway.inbox.mails = [mail_for(order)]
-        self.assertIsNotNone(asyncio.run(gateway.acheck(order)))
-
-    def test_payment_before_order_is_rejected(self):
-        gateway, order = self.verify([])
-        gateway.inbox.mails = [mail_for(order, offset=-600)]
-        self.assertIsNone(gateway.check(order))
-
-    def test_other_amount_is_rejected(self):
-        gateway, order = self.verify([])
-        other = gateway.create_order(2, 220)
-        gateway.inbox.mails = [mail_for(other)]
-        self.assertIsNone(gateway.check(order))
-
-    def test_foreign_sender_domain_is_rejected(self):
-        gateway, order = self.verify([])
-        auth = "mx.google.com; dmarc=pass header.from=evil.com"
-        gateway.inbox.mails = [mail_for(order, sender="x@evil.com", auth=auth)]
-        self.assertIsNone(gateway.check(order))
-
-    def test_dmarc_failure_is_rejected(self):
-        gateway, order = self.verify([])
-        auth = "mx.google.com; dmarc=fail header.from=famapp.in"
-        gateway.inbox.mails = [mail_for(order, auth=auth)]
-        self.assertIsNone(gateway.check(order))
-
-    def test_injected_auth_header_is_rejected(self):
-        gateway, order = self.verify([])
-        auth = "evil.example; dmarc=pass header.from=famapp.in"
-        gateway.inbox.mails = [mail_for(order, auth=auth)]
-        self.assertIsNone(gateway.check(order))
-
-    def test_dmarc_check_can_be_disabled(self):
-        gateway, order = self.verify([], require_dmarc=False)
-        gateway.inbox.mails = [mail_for(order, auth="")]
-        self.assertIsNotNone(gateway.check(order))
-
-    def test_expired_order_is_not_checked(self):
-        now = [NOW]
-        gateway = build(clock=lambda: now[0])
-        order = gateway.create_order(1, 220)
-        gateway.inbox.mails = [mail_for(order)]
-        now[0] += 901
-        self.assertIsNone(gateway.check(order))
+def test_gmail_factory_builds_inbox():
+    gateway = FamPayGateway.gmail("shop@fam", "me", "abcd efgh", payee="Store")
+    assert isinstance(gateway.inbox, GmailInbox)
+    assert gateway.inbox.user == "me@gmail.com"
+    assert gateway.inbox.password == "abcdefgh"
+    assert gateway.payee == "Store"
 
 
-if __name__ == "__main__":
-    unittest.main()
+def test_check_returns_matching_payment():
+    gateway, _ = make_gateway([build_mail()])
+    payment = gateway.check(UTR, 299)
+    assert payment is not None
+    assert payment.utr == UTR
+    assert payment.amount == Decimal("299.00")
+    assert payment.reference == UTR
+
+
+@pytest.mark.parametrize("amount", [299, "299", "299.00", Decimal("299"), Decimal("299.00")])
+def test_amount_types_are_equivalent(amount):
+    gateway, _ = make_gateway([build_mail()])
+    assert gateway.check(UTR, amount) is not None
+
+
+@pytest.mark.parametrize("amount", [300, 298, "298.99", "299.01", 29900])
+def test_amount_must_match_exactly(amount):
+    gateway, _ = make_gateway([build_mail()])
+    assert gateway.check(UTR, amount) is None
+
+
+def test_utr_must_match():
+    gateway, _ = make_gateway([build_mail()])
+    assert gateway.check("999999999999", 299) is None
+
+
+def test_utr_is_stripped_before_matching():
+    gateway, _ = make_gateway([build_mail()])
+    assert gateway.check(f"  {UTR}\n", 299) is not None
+
+
+@pytest.mark.parametrize(
+    "utr", ["", "12345", "1234567890123", "abcdefghijkl", "123456789O12", "1234 5678 9012"]
+)
+def test_malformed_utr_is_rejected_without_touching_the_mailbox(utr):
+    gateway, inbox = make_gateway([build_mail()])
+    assert gateway.check(utr, 299) is None
+    assert inbox.calls == []
+
+
+@pytest.mark.parametrize("amount", [0, -5, "0"])
+def test_non_positive_amount_raises(amount):
+    gateway, _ = make_gateway([build_mail()])
+    with pytest.raises(ValueError):
+        gateway.check(UTR, amount)
+    with pytest.raises(ValueError):
+        gateway.payment_uri(amount)
+
+
+def test_matching_mail_is_found_among_others():
+    mails = [
+        build_mail(body=alert_body(amount="₹500.00", utr="111111111111"), uid="1"),
+        build_mail(body="newsletter", uid="2"),
+        build_mail(body=alert_body(utr="222222222222"), uid="3"),
+        build_mail(body=alert_body(), uid="4"),
+    ]
+    gateway, _ = make_gateway(mails)
+    payment = gateway.check(UTR, 299)
+    assert payment is not None
+    assert payment.mail_id == "<m1@famapp.in>"
+
+
+def test_same_utr_with_different_amount_does_not_match():
+    gateway, _ = make_gateway([build_mail(body=alert_body(amount="₹10.00"))])
+    assert gateway.check(UTR, 299) is None
+
+
+@pytest.mark.parametrize(
+    "sender",
+    [
+        "alerts@evil.com",
+        "alerts@notfamapp.in",
+        "alerts@evilfamapp.in",
+        "alerts@famapp.in.evil.com",
+    ],
+)
+def test_untrusted_sender_domain_is_rejected(sender):
+    gateway, _ = make_gateway([build_mail(sender=sender)])
+    assert gateway.check(UTR, 299) is None
+
+
+@pytest.mark.parametrize("sender", ["alerts@famapp.in", "alerts@fampay.in", "alerts@mail.famapp.in"])
+def test_trusted_sender_domains_are_accepted(sender):
+    gateway, _ = make_gateway([build_mail(sender=sender)])
+    assert gateway.check(UTR, 299) is not None
+
+
+def test_custom_sender_domains():
+    gateway, _ = make_gateway(
+        [build_mail(sender="alerts@mybank.example")], sender_domains=("mybank.example",)
+    )
+    assert gateway.check(UTR, 299) is not None
+    default, _ = make_gateway([build_mail(sender="alerts@mybank.example")])
+    assert default.check(UTR, 299) is None
+
+
+@pytest.mark.parametrize(
+    "auth",
+    [
+        "",
+        auth_for("famapp.in").replace("dmarc=pass", "dmarc=fail"),
+        auth_for("famapp.in").replace("dmarc=pass", "dmarc=none"),
+        "mx.google.com; dkim=pass; spf=pass",
+        "mx.google.com; dmarc=pass header.from=evil.com",
+        "evil.example.net; dmarc=pass header.from=famapp.in",
+        "dmarc=pass header.from=famapp.in; mx.google.com",
+    ],
+)
+def test_failed_or_missing_dmarc_is_rejected(auth):
+    gateway, _ = make_gateway([build_mail(auth=auth)])
+    assert gateway.check(UTR, 299) is None
+
+
+def test_auth_header_whitespace_and_case_are_normalised():
+    auth = "  MX.Google.com;\n\tDMARC=PASS\n header.from=famapp.in"
+    gateway, _ = make_gateway([build_mail(auth=auth)])
+    assert gateway.check(UTR, 299) is not None
+
+
+def test_dmarc_can_be_disabled():
+    gateway, _ = make_gateway([build_mail(auth="")], require_dmarc=False)
+    assert gateway.check(UTR, 299) is not None
+
+
+def test_dmarc_disabled_still_enforces_sender_domain():
+    gateway, _ = make_gateway(
+        [build_mail(sender="alerts@evil.com", auth="")], require_dmarc=False
+    )
+    assert gateway.check(UTR, 299) is None
+
+
+def test_custom_auth_host():
+    auth = auth_for("famapp.in").replace("mx.google.com", "mx.example.org", 1)
+    gateway, _ = make_gateway([build_mail(auth=auth)], auth_host="MX.example.org")
+    assert gateway.check(UTR, 299) is not None
+
+
+def test_mail_exactly_at_window_edge_is_accepted():
+    edge = NOW - timedelta(seconds=1800)
+    gateway, _ = make_gateway([build_mail(date=edge)])
+    assert gateway.check(UTR, 299) is not None
+
+
+def test_mail_older_than_window_is_rejected():
+    stale = NOW - timedelta(seconds=1801)
+    gateway, _ = make_gateway([build_mail(date=stale)])
+    assert gateway.check(UTR, 299) is None
+
+
+def test_custom_max_age():
+    old = NOW - timedelta(hours=2)
+    short, _ = make_gateway([build_mail(date=old)])
+    long, _ = make_gateway([build_mail(date=old)], max_age=3 * 3600)
+    assert short.check(UTR, 299) is None
+    assert long.check(UTR, 299) is not None
+
+
+def test_mail_without_date_is_rejected():
+    gateway, _ = make_gateway([build_mail(date=None)])
+    assert gateway.check(UTR, 299) is None
+
+
+def test_inbox_receives_scan_limit_and_a_since_date_before_the_window():
+    gateway, inbox = make_gateway([build_mail()], scan_limit=7)
+    gateway.check(UTR, 299)
+    assert len(inbox.calls) == 1
+    since, limit = inbox.calls[0]
+    assert limit == 7
+    assert since <= (NOW - timedelta(seconds=1800)).date()
+
+
+def test_empty_inbox_returns_none():
+    gateway, _ = make_gateway([])
+    assert gateway.check(UTR, 299) is None
+
+
+def test_acheck_matches_check():
+    gateway, _ = make_gateway([build_mail()])
+    found = asyncio.run(gateway.acheck(UTR, 299))
+    missing = asyncio.run(gateway.acheck("999999999999", 299))
+    assert found is not None and found.utr == UTR
+    assert missing is None
+
+
+def test_payment_uri_contents():
+    gateway, _ = make_gateway([], payee="My Store", note="Premium plan")
+    parsed = urlparse(gateway.payment_uri(299))
+    assert parsed.scheme == "upi"
+    assert parsed.netloc == "pay"
+    assert parse_qs(parsed.query) == {
+        "pa": ["shop@fam"],
+        "pn": ["My Store"],
+        "am": ["299.00"],
+        "cu": ["INR"],
+        "tn": ["Premium plan"],
+    }
+
+
+def test_payment_uri_amount_is_two_decimals():
+    gateway, _ = make_gateway([])
+    assert "am=1250.00" in gateway.payment_uri("1250")
+    assert "am=99.50" in gateway.payment_uri("99.5")
+
+
+def test_qr_encodes_the_payment_uri(monkeypatch):
+    captured = {}
+
+    def fake_qr_png(data):
+        captured["data"] = data
+        return b"png-bytes"
+
+    monkeypatch.setattr(gateway_module, "qr_png", fake_qr_png)
+    gateway, _ = make_gateway([])
+    assert gateway.qr(299) == b"png-bytes"
+    assert captured["data"] == gateway.payment_uri(299)
+
+
+def test_qr_produces_png_with_real_renderer():
+    pytest.importorskip("qrcode")
+    gateway, _ = make_gateway([])
+    assert gateway.qr(299).startswith(b"\x89PNG\r\n\x1a\n")
