@@ -14,6 +14,7 @@ from .qr import qr_png, upi_uri
 
 DEFAULT_SENDER_DOMAINS = ("famapp.in", "fampay.in")
 _UTR = re.compile(r"\d{12}")
+_TXN = re.compile(r"(?=.*[A-Z])[A-Z0-9]{8,32}")
 
 
 def _amount(value: Any) -> Decimal:
@@ -21,6 +22,19 @@ def _amount(value: Any) -> Decimal:
     if amount <= 0:
         raise ValueError("amount must be positive")
     return amount.quantize(Decimal("0.01"))
+
+
+def normalize_reference(value: Any) -> Optional[str]:
+    reference = str(value).strip().upper()
+    if _UTR.fullmatch(reference) or _TXN.fullmatch(reference):
+        return reference
+    return None
+
+
+def _matches(payment: Payment, reference: str) -> bool:
+    if _UTR.fullmatch(reference):
+        return payment.utr == reference
+    return (payment.transaction_id or "").upper() == reference
 
 
 class FamPayGateway:
@@ -76,9 +90,9 @@ class FamPayGateway:
             and f"header.from={domain}" in header
         )
 
-    def check(self, utr: str, amount: Any) -> Optional[Payment]:
-        utr = utr.strip()
-        if not _UTR.fullmatch(utr):
+    def check(self, reference: str, amount: Any) -> Optional[Payment]:
+        reference = normalize_reference(reference)
+        if reference is None:
             return None
         expected = _amount(amount)
         floor = self._clock() - self.max_age
@@ -89,9 +103,9 @@ class FamPayGateway:
             if not self._trusted(mail):
                 continue
             payment = parse_payment(mail)
-            if payment and payment.utr == utr and payment.amount == expected:
+            if payment and payment.amount == expected and _matches(payment, reference):
                 return payment
         return None
 
-    async def acheck(self, utr: str, amount: Any) -> Optional[Payment]:
-        return await asyncio.to_thread(self.check, utr, amount)
+    async def acheck(self, reference: str, amount: Any) -> Optional[Payment]:
+        return await asyncio.to_thread(self.check, reference, amount)
