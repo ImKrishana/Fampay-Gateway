@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fampay-gateway"
+version = "1.0.0"
+description = "FamPay UPI gateway: unique-amount QR orders verified from FamApp credit alerts in Gmail"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+dependencies = [
+    "imap-tools>=1.0",
+    "qrcode[pil]>=7.4",
+]
+keywords = ["fampay", "famapp", "upi", "payment", "qr", "gmail", "imap"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+]
+
+[project.urls]
+Homepage = "https://github.com/ImKrishana/Fampay-Gateway"
+Issues = "https://github.com/ImKrishana/Fampay-Gateway/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
