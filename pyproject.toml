@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fampay-gateway"
-version = "2.0.0"
+version = "2.1.0"
 description = "FamPay UPI gateway: UTR-verified QR payments confirmed from FamApp credit alerts in Gmail"
 readme = "README.md"
 license = { text = "MIT" }
