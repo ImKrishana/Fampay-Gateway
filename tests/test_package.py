@@ -2,7 +2,7 @@ import fampay_gateway
 
 
 def test_version():
-    assert fampay_gateway.__version__ == "2.0.0"
+    assert fampay_gateway.__version__ == "2.1.0"
 
 
 def test_all_exports_resolve():
