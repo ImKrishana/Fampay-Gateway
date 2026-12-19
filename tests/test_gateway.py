@@ -67,12 +67,20 @@ def test_utr_is_stripped_before_matching():
 
 
 @pytest.mark.parametrize(
-    "utr", ["", "12345", "1234567890123", "abcdefghijkl", "123456789O12", "1234 5678 9012"]
+    "reference",
+    ["", "12345", "1234567890123", "1234 5678 9012", "FMP-IB1234567", "FMPIB12", "F" * 33, "12345678"],
 )
-def test_malformed_utr_is_rejected_without_touching_the_mailbox(utr):
+def test_malformed_reference_is_rejected_without_touching_the_mailbox(reference):
     gateway, inbox = make_gateway([build_mail()])
-    assert gateway.check(utr, 299) is None
+    assert gateway.check(reference, 299) is None
     assert inbox.calls == []
+
+
+@pytest.mark.parametrize("reference", ["abcdefghijkl", "123456789O12", "FMPIB9999999"])
+def test_well_formed_but_unknown_reference_scans_and_finds_nothing(reference):
+    gateway, inbox = make_gateway([build_mail()])
+    assert gateway.check(reference, 299) is None
+    assert len(inbox.calls) == 1
 
 
 @pytest.mark.parametrize("amount", [0, -5, "0"])
@@ -256,3 +264,84 @@ def test_qr_produces_png_with_real_renderer():
     pytest.importorskip("qrcode")
     gateway, _ = make_gateway([])
     assert gateway.qr(299).startswith(b"\x89PNG\r\n\x1a\n")
+
+
+TXN = "FMPIB7229990945"
+
+
+def txn_only_mail(**kw):
+    return build_mail(body=alert_body(txn=TXN, utr=None), **kw)
+
+
+def test_transaction_id_matches_when_mail_has_no_utr():
+    gateway, _ = make_gateway([txn_only_mail()])
+    payment = gateway.check(TXN, 299)
+    assert payment is not None
+    assert payment.utr is None
+    assert payment.transaction_id == TXN
+    assert payment.reference == TXN
+
+
+@pytest.mark.parametrize("value", [TXN.lower(), f"  {TXN}\n", TXN.title()])
+def test_transaction_id_is_case_and_whitespace_insensitive(value):
+    gateway, _ = make_gateway([txn_only_mail()])
+    assert gateway.check(value, 299) is not None
+
+
+def test_transaction_id_needs_exact_amount():
+    gateway, _ = make_gateway([txn_only_mail()])
+    assert gateway.check(TXN, 300) is None
+
+
+def test_wrong_transaction_id_does_not_match():
+    gateway, _ = make_gateway([txn_only_mail()])
+    assert gateway.check("FMPIB0000000000", 299) is None
+
+
+def test_mail_with_both_ids_matches_either_and_reference_is_stable():
+    gateway, _ = make_gateway([build_mail(body=alert_body(txn=TXN, utr=UTR))])
+    by_utr = gateway.check(UTR, 299)
+    by_txn = gateway.check(TXN, 299)
+    assert by_utr is not None and by_txn is not None
+    assert by_utr.reference == by_txn.reference == UTR
+
+
+def test_utr_is_never_matched_against_transaction_id_field():
+    gateway, _ = make_gateway([build_mail(body=alert_body(txn=TXN, utr=None))])
+    assert gateway.check(UTR, 299) is None
+
+
+def test_transaction_id_is_never_matched_against_utr_field():
+    gateway, _ = make_gateway([build_mail(body=alert_body(txn="FMPIB1", utr=UTR))])
+    assert gateway.check(TXN, 299) is None
+
+
+def test_transaction_id_respects_trust_and_age_checks():
+    untrusted, _ = make_gateway([txn_only_mail(sender="alerts@evil.com")])
+    assert untrusted.check(TXN, 299) is None
+    stale, _ = make_gateway([txn_only_mail(date=NOW - timedelta(seconds=1801))])
+    assert stale.check(TXN, 299) is None
+
+
+def test_acheck_accepts_transaction_id():
+    gateway, _ = make_gateway([txn_only_mail()])
+    assert asyncio.run(gateway.acheck(TXN, 299)) is not None
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        (UTR, UTR),
+        (f" {UTR} ", UTR),
+        ("fmpib7229990945", TXN),
+        (TXN, TXN),
+        ("", None),
+        ("12345", None),
+        ("1234 5678 9012", None),
+        ("FMP-IB1", None),
+    ],
+)
+def test_normalize_reference(value, expected):
+    from fampay_gateway import normalize_reference
+
+    assert normalize_reference(value) == expected
