@@ -1,96 +1,159 @@
 # Fampay-Gateway
 
-Python library for accepting FamPay UPI payments without a payment gateway.
+UPI payment verification for [FamPay](https://fampay.in) accounts. Generate a UPI QR for any amount, then verify the payment by matching the customer's **UTR** against the FamApp credit alert that lands in your Gmail inbox.
 
-1. Create an order. The library picks a unique amount (`220.37`) so each payer is identifiable.
-2. Show the UPI QR for that amount.
-3. When the payer says "paid", the library scans the Gmail inbox that receives FamApp credit alerts and matches the exact amount.
+No payment gateway account, no webhooks, no merchant onboarding. Just a FamPay UPI ID and a Gmail mailbox.
 
-## Install
+## How it works
+
+1. You generate a UPI QR for the plan amount with `gateway.qr(amount)`.
+2. The customer pays and sends you the 12-digit UTR from their UPI app.
+3. `gateway.check(utr, amount)` reads recent mail over IMAP and returns a `Payment` only if all of these hold:
+   - the mail is from a trusted FamApp sender domain
+   - the mail passes DMARC (`dmarc=pass`, aligned with the sender domain)
+   - the mail is newer than `max_age` seconds
+   - the credit alert contains the same UTR
+   - the credited amount equals the expected amount exactly
+4. You store `payment.reference` with a unique constraint so one payment can never be redeemed twice.
+
+The library is stateless. It keeps no orders in memory, so it is safe across restarts and multiple workers.
+
+## Installation
 
 ```bash
-pip install "fampay-gateway @ git+https://github.com/ImKrishana/Fampay-Gateway.git@v1.0.0"
+pip install "fampay-gateway @ git+https://github.com/ImKrishana/Fampay-Gateway.git@v2.0.0"
 ```
 
-In `requirements.txt`:
+Requires Python 3.9+. Dependencies: `imap-tools`, `qrcode[pil]`.
 
-```
-fampay-gateway @ git+https://github.com/ImKrishana/Fampay-Gateway.git@v1.0.0
-```
+## Gmail setup
 
-Pin a tag (`@v1.0.0`) so a later push to `main` cannot change what your bot runs.
+1. Enable 2-Step Verification on the Gmail account that receives FamApp alerts.
+2. Create an [App Password](https://myaccount.google.com/apppasswords).
+3. Make sure IMAP is enabled in Gmail settings.
+4. Make sure FamApp credit alerts arrive in the **INBOX** of that account.
 
-## Usage
+## Quick start
 
 ```python
 from fampay_gateway import FamPayGateway
 
 gateway = FamPayGateway.gmail(
     "yourname@fam",
-    "alerts@gmail.com",
-    "gmail app password",
-    payee="My Shop",
+    "you@gmail.com",
+    "abcd efgh ijkl mnop",
+    payee="My Store",
 )
 
-order = gateway.create_order(owner=user_id, amount=220, payload={"plan": "30d"})
-png = gateway.qr(order)
+png = gateway.qr(299)
+uri = gateway.payment_uri(299)
 
-payment = await gateway.acheck(order)
+payment = gateway.check("123456789012", 299)
 if payment:
-    claim_once(payment.reference)
-    gateway.drop_order(user_id)
+    print(payment.reference, payment.amount, payment.paid_at)
 ```
 
-`check` is the blocking version, `acheck` runs it in a thread.
+Async:
 
-### Replay protection
+```python
+payment = await gateway.acheck("123456789012", 299)
+```
 
-The library keeps orders in memory only. Store `payment.reference` (UTR, else Transaction ID, else Message-ID) in your database with a unique index and grant the purchase only if the insert succeeds. Two users can never share an amount while their orders are live, but only your database can stop the same mail being used twice across restarts.
+`check` is blocking (IMAP). `acheck` runs it in a worker thread.
 
-## Matching rules
+## Preventing replay
 
-A mail pays an order only if all of these hold:
+Verification alone does not stop the same UTR from being submitted twice. Claim the reference atomically in your own storage before granting anything.
 
-- Sender domain is in `sender_domains` (default `famapp.in`, `fampay.in`).
-- With `require_dmarc=True` (default), the first `Authentication-Results` header starts with `mx.google.com`, says `dmarc=pass`, and `header.from` equals the sender domain. Only the topmost header is trusted because Gmail adds its own on top, and anyone can add more below it.
-- The mail's `Date` is not older than the order (60 s clock skew allowed).
-- The body parses as a FamApp credit alert, and the amount equals the order amount exactly.
+```python
+try:
+    await db.payments.insert_one({"_id": payment.reference, "user_id": user_id})
+except DuplicateKeyError:
+    return
+```
 
-Orders last 15 minutes (`order_ttl`) and the unique paise slot is held for 5 more minutes after that.
+If granting fails afterwards, delete the claim so the customer can retry.
 
-## First run: check your sender
+## API
+
+### `FamPayGateway.gmail(upi_id, gmail, app_password, **options)`
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `payee` | `"Payment"` | Payee name shown in the UPI app (`pn`). |
+| `note` | `""` | Transaction note (`tn`). |
+| `max_age` | `1800` | Only mails newer than this many seconds are considered. |
+| `sender_domains` | `("famapp.in", "fampay.in")` | Allowed sender domains. Subdomains are accepted. |
+| `require_dmarc` | `True` | Require `dmarc=pass` aligned with the sender domain in `Authentication-Results`. |
+| `auth_host` | `"mx.google.com"` | The authentication-results header must start with this host. |
+| `scan_limit` | `50` | Maximum number of recent mails fetched per check. |
+
+`gmail` may be a bare username; `@gmail.com` is appended. Spaces in the app password are stripped.
+
+### Methods
+
+| Method | Returns | Description |
+| --- | --- | --- |
+| `payment_uri(amount)` | `str` | `upi://pay?...` link for the amount. |
+| `qr(amount)` | `bytes` | PNG image of the payment QR. |
+| `check(utr, amount)` | `Payment \| None` | Blocking verification. |
+| `acheck(utr, amount)` | `Payment \| None` | Async wrapper around `check`. |
+
+`amount` accepts `int`, `str`, or `Decimal` and must be positive. `check` returns `None` immediately if `utr` is not exactly 12 digits.
+
+### `Payment`
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `amount` | `Decimal` | Credited amount. |
+| `sender` | `str` | Payer name from the alert. |
+| `utr` | `str \| None` | 12-digit UTR. |
+| `transaction_id` | `str \| None` | FamApp transaction ID. |
+| `paid_at` | `datetime \| None` | Payment time (IST, timezone-aware). |
+| `balance` | `Decimal \| None` | Updated balance from the alert. |
+| `mail_id` | `str` | Message-ID of the alert mail. |
+| `reference` | `str` | `utr`, else `transaction_id`, else `mail:<mail_id>`. Use this as your unique key. |
+
+### Errors
+
+| Exception | Meaning |
+| --- | --- |
+| `GatewayError` | Base class. |
+| `MailboxError` | IMAP or network failure. |
+| `MailboxAuthError` | Gmail login failed (wrong app password or IMAP disabled). |
+
+## Debugging the mail format
+
+Print the most recent mails and how they parse:
 
 ```bash
-GMAIL=alerts@gmail.com GMAIL_APP_PASSWORD=xxxxxxxxxxxxxxxx python -m fampay_gateway inspect 10
+GMAIL=you@gmail.com GMAIL_APP_PASSWORD="abcd efgh ijkl mnop" python -m fampay_gateway inspect 10
 ```
 
-This prints sender, the Gmail authentication header and the parsed result for recent mails. If your alerts come from another domain, pass `sender_domains=("that.domain",)`. If `auth=` does not show `dmarc=pass`, either fix the sender domain or pass `require_dmarc=False`.
+For each mail it shows the sender, date, subject, the start of `Authentication-Results`, and the parsed payment (or `not a credit alert`). Use it to confirm that DMARC passes and that the UTR is being picked up.
 
-## Gmail setup
+## Security notes
 
-Use a dedicated Gmail account that receives only FamApp alerts. The app password gives full IMAP access to that mailbox. Enable 2-Step Verification, then create an app password at https://myaccount.google.com/apppasswords.
+- Keep `require_dmarc=True` in production. Without it, anyone who can send mail to your inbox with a forged `From` can fake a credit alert.
+- Keep `sender_domains` as narrow as possible.
+- Amount is matched exactly. Overpayments and underpayments are not accepted.
+- `max_age` bounds how old a payment can be. A larger window gives more room to slow payers and also more room for someone to reuse another person's UTR.
+- Never commit the Gmail app password. Load it from environment variables or a secrets manager.
 
-## Mail format
+## Limitations
 
-The parser targets this layout and ignores everything else:
+- Gmail limits simultaneous IMAP connections per account (about 15). Under load, cap concurrent checks, for example with a semaphore.
+- Verification depends on FamApp's alert email format. If FamApp changes it, `parser.py` needs updating.
+- Each `check` opens a fresh IMAP connection and fetches recent mail. It is built for on-demand checks, not for high-frequency polling.
 
-```
-You have successfully received
-₹150.0
-from Himanshu
-Transaction ID : FMPIB7208544671
-Date : 02:24 PM IST, 16 December 2026
-Updated Balance : ₹948.25
-UTR : 635025723453
-```
+## Migrating from 1.x
 
-If FamApp changes the template, only `src/fampay_gateway/parser.py` needs editing. Add the new sample to `tests/_samples.py`.
+2.0.0 removes unique-amount orders.
 
-## Tests
-
-```bash
-PYTHONPATH=src:tests python -m unittest discover -s tests -v
-```
+- Removed: `Order`, `NoFreeAmount`, `create_order`, `get_order`, `drop_order`, `order_ttl`, `clock_skew`.
+- Changed: `qr(order)` and `payment_uri(order)` now take an amount.
+- Changed: `check(order)` is now `check(utr, amount)`.
+- Added: `max_age`.
 
 ## License
 
